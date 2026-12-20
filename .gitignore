@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.log
+*.tsbuildinfo
+.turbo/
+.DS_Store
+
+# never commit real environment files
+.env
+.env.*
+!.env.example

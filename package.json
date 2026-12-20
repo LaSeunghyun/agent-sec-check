@@ -1,0 +1,41 @@
+{
+  "name": "agent-sec-check",
+  "version": "0.1.0",
+  "description": "Offline, read-only security scanner for AI coding agent configs (Claude Code, OpenAI Codex, MCP), hardcoded secrets, and exposed local dev servers.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "agent-sec-check": "dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --test test/*.test.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "security",
+    "claude-code",
+    "codex",
+    "mcp",
+    "secrets-scanning",
+    "cli",
+    "ai-agent",
+    "devsecops"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

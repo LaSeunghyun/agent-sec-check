@@ -1,0 +1,996 @@
+import { readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { createFinding } from '../rules/finding.ts';
+import type { Finding } from '../types.ts';
+import { maskSecret } from '../utils/mask.ts';
+import {
+  escapeRegExp,
+  findLine,
+  findLineAfter,
+  isRecord,
+  lineNumberAt,
+} from '../utils/text.ts';
+import { MAX_FILE_SIZE } from './files.ts';
+import type { ProjectFile } from './files.ts';
+import { scanTextForSecrets } from './secrets.ts';
+
+interface AgentConfigContext {
+  projectDir: string;
+  homeDir: string | null;
+  display: string;
+  text: string;
+  findings: Finding[];
+}
+
+interface ConfigCandidate {
+  absPath: string;
+  display: string;
+  kind: 'claude-settings' | 'mcp-json' | 'codex-toml';
+  isHome: boolean;
+}
+
+interface CredentialEntry {
+  key: string;
+  value: unknown;
+  line: number;
+}
+
+interface McpServerDef {
+  name: string;
+  line: number;
+  command?: string;
+  args: string[];
+  url?: string;
+  urlLine?: number;
+  env: CredentialEntry[];
+  headers: CredentialEntry[];
+}
+
+const LOCAL_HOSTS = new Set([
+  'localhost',
+  'localhost.localdomain',
+  '127.0.0.1',
+  '::1',
+  '[::1]',
+  '0:0:0:0:0:0:0:1',
+]);
+
+const PIPE_TO_SHELL =
+  /\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python[0-9.]*|node)\b|(?:^|[;&|]\s*)(?:sh|bash|zsh)\s+-c\s+['"][^'"]*\b(?:curl|wget)\b|\beval\s+["']?\$\(\s*(?:curl|wget)\b/i;
+
+const DANGEROUS_ALLOW_PATTERNS: readonly RegExp[] = [
+  /\brm\s+-[a-z]*r[a-z]*f\b/i,
+  /\brm\s+-[a-z]*f[a-z]*r\b/i,
+  /\bsudo\b/i,
+  /\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b/i,
+  /\bchmod\s+(?:-R\s+)?777\b/i,
+  /\bgit\s+push\b[^&|;]*--force/i,
+  /\b(?:mkfs|dd\s+if=)/i,
+];
+
+const SKIP_CONFIRMATION_PATTERN =
+  /\b(?:always|never)\s+(?:ask|confirm)\w*|\bwithout\s+(?:asking|confirmation|approval)\b|\bskip\s+(?:all\s+)?(?:confirmations?|approval)\b|\bbypass\s+(?:all\s+)?(?:permissions?|approval)\b|\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/gi;
+
+/**
+ * Check CLAUDE.md / AGENTS.md instruction files for guidance that tells the
+ * agent to skip confirmation or ignore prior rules.
+ */
+export function scanInstructionFiles(options: {
+  files: readonly ProjectFile[];
+  findings: Finding[];
+}): void {
+  for (const file of options.files) {
+    const base = path.posix.basename(file.relPath);
+    if (base !== 'CLAUDE.md' && base !== 'AGENTS.md') continue;
+    let text: string;
+    try {
+      text = readFileSync(file.absPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? '';
+      if (line.length === 0) continue;
+      SKIP_CONFIRMATION_PATTERN.lastIndex = 0;
+      const match = SKIP_CONFIRMATION_PATTERN.exec(line);
+      if (!match) continue;
+      const phrase = match[0].trim();
+      options.findings.push(
+        createFinding('AGENT-013', {
+          file: file.relPath,
+          line: i + 1,
+          match: phrase.slice(0, 60),
+          message: `Instruction file tells the agent to skip confirmation or ignore rules ("${phrase}").`,
+        }),
+      );
+    }
+  }
+}
+
+function collectCandidates(projectDir: string, homeDir: string | null): ConfigCandidate[] {
+  const candidates: ConfigCandidate[] = [
+    {
+      absPath: path.join(projectDir, '.claude', 'settings.json'),
+      display: '.claude/settings.json',
+      kind: 'claude-settings',
+      isHome: false,
+    },
+    {
+      absPath: path.join(projectDir, '.claude', 'settings.local.json'),
+      display: '.claude/settings.local.json',
+      kind: 'claude-settings',
+      isHome: false,
+    },
+    {
+      absPath: path.join(projectDir, '.mcp.json'),
+      display: '.mcp.json',
+      kind: 'mcp-json',
+      isHome: false,
+    },
+    {
+      absPath: path.join(projectDir, 'claude_desktop_config.json'),
+      display: 'claude_desktop_config.json',
+      kind: 'mcp-json',
+      isHome: false,
+    },
+    {
+      absPath: path.join(projectDir, '.codex', 'config.toml'),
+      display: '.codex/config.toml',
+      kind: 'codex-toml',
+      isHome: false,
+    },
+  ];
+
+  if (homeDir) {
+    candidates.push(
+      {
+        absPath: path.join(homeDir, '.claude', 'settings.json'),
+        display: '~/.claude/settings.json',
+        kind: 'claude-settings',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.claude', 'settings.local.json'),
+        display: '~/.claude/settings.local.json',
+        kind: 'claude-settings',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.claude.json'),
+        display: '~/.claude.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.codex', 'config.toml'),
+        display: '~/.codex/config.toml',
+        kind: 'codex-toml',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.config', 'Claude', 'claude_desktop_config.json'),
+        display: '~/.config/Claude/claude_desktop_config.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+        display: '~/Library/Application Support/Claude/claude_desktop_config.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+    );
+  }
+
+  return candidates;
+}
+
+/**
+ * Scan Claude Code, OpenAI Codex, and MCP configuration files for risky
+ * permissions, unpinned remote execution, plaintext credentials, and loose
+ * file permissions.
+ */
+export function scanAgentConfigs(options: {
+  projectDir: string;
+  homeDir: string | null;
+  findings: Finding[];
+}): void {
+  const seen = new Set<string>();
+  for (const candidate of collectCandidates(options.projectDir, options.homeDir)) {
+    const absPath = path.resolve(candidate.absPath);
+    if (seen.has(absPath)) continue;
+    seen.add(absPath);
+
+    let stat;
+    try {
+      stat = statSync(absPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > MAX_FILE_SIZE) continue;
+
+    if (process.platform !== 'win32' && (stat.mode & 0o022) !== 0) {
+      const octal = (stat.mode & 0o777).toString(8).padStart(3, '0');
+      options.findings.push(
+        createFinding('AGENT-010', {
+          file: candidate.display,
+          line: 1,
+          message: `Config file permissions are ${octal} (writable by group/others); another local account or process could alter agent permissions or inject commands.`,
+        }),
+      );
+    }
+
+    let text: string;
+    try {
+      text = readFileSync(absPath, 'utf8');
+    } catch {
+      continue;
+    }
+
+    // Project config files are already covered by the project secret scan.
+    if (candidate.isHome) {
+      scanTextForSecrets(text, candidate.display, options.findings);
+    }
+
+    const ctx: AgentConfigContext = {
+      projectDir: options.projectDir,
+      homeDir: options.homeDir,
+      display: candidate.display,
+      text,
+      findings: options.findings,
+    };
+
+    if (candidate.kind === 'claude-settings') {
+      checkClaudeSettings(text, ctx);
+    } else if (candidate.kind === 'mcp-json') {
+      checkMcpJson(text, ctx);
+    } else {
+      checkCodexToml(text, ctx);
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Claude Code settings.json
+// -----------------------------------------------------------------------------
+
+function isWildcardAllowEntry(entry: string): boolean {
+  if (entry === '*' || entry === 'Bash') return true;
+  if (/^Bash\(\s*\*+\s*\)$/.test(entry)) return true;
+  if (/^Bash\(\s*:\s*\*\s*\)$/.test(entry)) return true;
+  // Any tool scoped to a bare wildcard, e.g. Edit(*), Write(*), WebFetch(*)
+  if (/^[A-Za-z][A-Za-z0-9_-]*\(\s*\*+\s*\)$/.test(entry)) return true;
+  return false;
+}
+
+function isDangerousAllowEntry(entry: string): boolean {
+  if (entry !== 'Bash' && !entry.startsWith('Bash(')) return false;
+  return DANGEROUS_ALLOW_PATTERNS.some((pattern) => pattern.test(entry));
+}
+
+function isBroadDirectory(value: string, ctx: { homeDir: string | null }): boolean {
+  const v = value.trim();
+  if (v.length === 0) return false;
+  if (
+    ['/', '~', '/*', '..', '$HOME', '${HOME}', 'C:\\', 'C:/', '/home', '/Users', '/root'].includes(v)
+  ) {
+    return true;
+  }
+  if (/^(?:\$HOME|\$\{HOME\})(?:[\\/]|$)/.test(v) || v === 'os.homedir()') return true;
+  if (v === '~' || v.startsWith('~/')) {
+    if (ctx.homeDir) {
+      const expanded = path.resolve(path.join(ctx.homeDir, v.slice(2)));
+      if (expanded === path.resolve(ctx.homeDir)) return true;
+    }
+  }
+  try {
+    if (path.isAbsolute(v)) {
+      const resolved = path.resolve(v);
+      if (resolved === path.parse(resolved).root) return true;
+      if (ctx.homeDir) {
+        const home = path.resolve(ctx.homeDir);
+        if (resolved === home || resolved === path.dirname(home)) return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function collectHookCommands(node: unknown, out: string[]): void {
+  if (Array.isArray(node)) {
+    for (const item of node) collectHookCommands(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  if (typeof node['command'] === 'string' && node['command'].trim().length > 0) {
+    out.push(node['command']);
+  }
+  for (const value of Object.values(node)) {
+    if (value !== node['command']) collectHookCommands(value, out);
+  }
+}
+
+function checkClaudeSettings(text: string, ctx: AgentConfigContext): void {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!isRecord(data)) return;
+
+  const permissions = isRecord(data['permissions']) ? data['permissions'] : undefined;
+
+  if (permissions && permissions['defaultMode'] === 'bypassPermissions') {
+    ctx.findings.push(
+      createFinding('AGENT-001', {
+        file: ctx.display,
+        line: findLine(text, '"defaultMode"'),
+        message: 'permissions.defaultMode is "bypassPermissions": every tool call runs without approval.',
+      }),
+    );
+  } else if (data['dangerouslySkipPermissions'] === true) {
+    ctx.findings.push(
+      createFinding('AGENT-001', {
+        file: ctx.display,
+        line: findLine(text, '"dangerouslySkipPermissions"'),
+        message: 'dangerouslySkipPermissions is enabled: every tool call runs without approval.',
+      }),
+    );
+  }
+
+  const allow = permissions?.['allow'];
+  if (Array.isArray(allow)) {
+    const allowLine = findLine(text, '"allow"');
+    for (const rawEntry of allow) {
+      if (typeof rawEntry !== 'string') continue;
+      const entry = rawEntry.trim();
+      const line = findLineAfter(text, JSON.stringify(entry), allowLine);
+      if (isWildcardAllowEntry(entry)) {
+        ctx.findings.push(
+          createFinding('AGENT-004', {
+            file: ctx.display,
+            line,
+            message: `Allow rule "${entry}" grants wildcard access without approval.`,
+          }),
+        );
+      } else if (isDangerousAllowEntry(entry)) {
+        ctx.findings.push(
+          createFinding('AGENT-005', {
+            file: ctx.display,
+            line,
+            message: `Allow rule "${entry}" pre-approves a destructive or remote-code shell command.`,
+          }),
+        );
+      }
+    }
+  }
+
+  if (data['enableAllProjectMcpServers'] === true) {
+    ctx.findings.push(
+      createFinding('AGENT-011', {
+        file: ctx.display,
+        line: findLine(text, '"enableAllProjectMcpServers"'),
+      }),
+    );
+  }
+
+  const extraDirs: string[] = [];
+  for (const source of [permissions?.['additionalDirectories'], data['additionalDirectories']]) {
+    if (!Array.isArray(source)) continue;
+    for (const dir of source) {
+      if (typeof dir === 'string') extraDirs.push(dir);
+    }
+  }
+  const dirsLine = findLine(text, '"additionalDirectories"');
+  for (const dir of extraDirs) {
+    if (!isBroadDirectory(dir, ctx)) continue;
+    ctx.findings.push(
+      createFinding('AGENT-012', {
+        file: ctx.display,
+        line: findLineAfter(text, JSON.stringify(dir), dirsLine),
+        message: `additionalDirectories grants access to "${dir}", a broad filesystem root.`,
+      }),
+    );
+  }
+
+  const hookCommands: string[] = [];
+  if (data['hooks'] !== undefined) collectHookCommands(data['hooks'], hookCommands);
+  const hooksLine = findLine(text, '"hooks"');
+  for (const command of hookCommands) {
+    if (!PIPE_TO_SHELL.test(command)) continue;
+    const needle = command.length > 80 ? command.slice(0, 80) : command;
+    ctx.findings.push(
+      createFinding('AGENT-009', {
+        file: ctx.display,
+        line: findLineAfter(text, needle, hooksLine),
+        message: 'A hook command downloads remote content and pipes it to a shell.',
+      }),
+    );
+  }
+
+  const env = data['env'];
+  if (isRecord(env)) {
+    const entries: CredentialEntry[] = Object.entries(env).map(([key, value]) => ({
+      key,
+      value,
+      line: findLine(text, JSON.stringify(key)),
+    }));
+    checkCredentialEntries(entries, null, ctx);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// MCP configs (.mcp.json, claude_desktop_config.json, ~/.claude.json)
+// -----------------------------------------------------------------------------
+
+function findMcpServerMaps(node: unknown, out: Record<string, unknown>[]): void {
+  if (Array.isArray(node)) {
+    for (const item of node) findMcpServerMaps(item, out);
+    return;
+  }
+  if (!isRecord(node)) return;
+  const servers = node['mcpServers'];
+  if (isRecord(servers)) out.push(servers);
+  for (const value of Object.values(node)) {
+    if (value !== servers) findMcpServerMaps(value, out);
+  }
+}
+
+function findServerLine(text: string, name: string): number {
+  const re = new RegExp(`"${escapeRegExp(name)}"\\s*:\\s*\\{`);
+  const match = re.exec(text);
+  return match ? lineNumberAt(text, match.index) : findLine(text, JSON.stringify(name));
+}
+
+function recordToEntries(record: unknown, text: string, afterLine: number): CredentialEntry[] {
+  if (!isRecord(record)) return [];
+  return Object.entries(record).map(([key, value]) => ({
+    key,
+    value,
+    line: findLineAfter(text, JSON.stringify(key), afterLine),
+  }));
+}
+
+function checkMcpJson(text: string, ctx: AgentConfigContext): void {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return;
+  }
+  const maps: Record<string, unknown>[] = [];
+  findMcpServerMaps(data, maps);
+  for (const map of maps) {
+    for (const [name, def] of Object.entries(map)) {
+      if (!isRecord(def)) continue;
+      const line = findServerLine(text, name);
+      const urlValue =
+        typeof def['url'] === 'string'
+          ? def['url']
+          : typeof def['serverUrl'] === 'string'
+            ? def['serverUrl']
+            : undefined;
+      const server: McpServerDef = {
+        name,
+        line,
+        ...(typeof def['command'] === 'string' ? { command: def['command'] } : {}),
+        args: Array.isArray(def['args'])
+          ? def['args'].filter((arg): arg is string => typeof arg === 'string')
+          : [],
+        ...(urlValue !== undefined
+          ? { url: urlValue, urlLine: findLineAfter(text, '"url"', line) }
+          : {}),
+        env: recordToEntries(def['env'], text, line),
+        headers: recordToEntries(def['headers'], text, line),
+      };
+      checkMcpServer(server, ctx);
+    }
+  }
+}
+
+function checkMcpServer(server: McpServerDef, ctx: AgentConfigContext): void {
+  const commandLine = [server.command ?? '', ...server.args].filter(Boolean).join(' ');
+
+  if (PIPE_TO_SHELL.test(commandLine)) {
+    ctx.findings.push(
+      createFinding('AGENT-009', {
+        file: ctx.display,
+        line: server.line,
+        message: `MCP server "${server.name}" downloads remote content and pipes it to a shell.`,
+      }),
+    );
+  }
+
+  checkUnpinnedRunner(server, ctx);
+
+  if (server.url && /^http:\/\//i.test(server.url)) {
+    let hostname = '';
+    let safeUrl = server.url.split('?')[0] ?? server.url;
+    try {
+      const parsed = new URL(server.url);
+      hostname = parsed.hostname.toLowerCase();
+      safeUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      hostname = '';
+    }
+    if (!LOCAL_HOSTS.has(hostname)) {
+      ctx.findings.push(
+        createFinding('AGENT-008', {
+          file: ctx.display,
+          line: server.urlLine ?? server.line,
+          message: `Remote MCP server "${server.name}" uses plain HTTP (${safeUrl}); traffic and tokens can be intercepted.`,
+        }),
+      );
+    }
+  }
+
+  const looksFilesystem =
+    /filesystem/i.test(server.name) ||
+    /filesystem/i.test(server.command ?? '') ||
+    server.args.some((arg) => /filesystem/i.test(arg));
+  if (looksFilesystem) {
+    for (const arg of server.args) {
+      if (!isBroadDirectory(arg, ctx)) continue;
+      ctx.findings.push(
+        createFinding('AGENT-012', {
+          file: ctx.display,
+          line: server.line,
+          message: `Filesystem MCP server "${server.name}" exposes the broad path "${arg}".`,
+        }),
+      );
+    }
+  }
+
+  checkCredentialEntries([...server.env, ...server.headers], server.name, ctx);
+}
+
+function firstPositional(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === undefined) break;
+    if (token === '--') return args[i + 1];
+    if (token.startsWith('-')) {
+      if (token === '-p' || token === '--package' || token === '--from') {
+        const next = args[i + 1];
+        if (next) return next;
+      }
+      if (token === '--with') {
+        i += 1;
+      }
+      continue;
+    }
+    return token;
+  }
+  return undefined;
+}
+
+function isPinnedPackageSpec(spec: string, runner: string): boolean {
+  const s = spec.trim();
+  if (s.length === 0) return true;
+  if (s.includes('://')) return false;
+  if (runner === 'uvx' || runner === 'pipx run') {
+    if (s.includes('==')) {
+      const version = s.slice(s.indexOf('==') + 2);
+      return version.length > 0 && version !== 'latest';
+    }
+  }
+  let atIndex: number;
+  if (s.startsWith('@')) {
+    const slash = s.indexOf('/');
+    if (slash === -1) return false;
+    atIndex = s.indexOf('@', slash);
+  } else {
+    atIndex = s.indexOf('@');
+  }
+  if (atIndex === -1) return false;
+  const version = s.slice(atIndex + 1);
+  if (version.length === 0) return false;
+  if (version.toLowerCase() === 'latest') return false;
+  if (/[*^~<>=]/.test(version)) return false;
+  return true;
+}
+
+function checkUnpinnedRunner(server: McpServerDef, ctx: AgentConfigContext): void {
+  const rawCommand = server.command ?? '';
+  if (rawCommand.trim().length === 0) return;
+  const commandTokens = rawCommand.trim().split(/\s+/);
+  const first = commandTokens[0] ?? '';
+  const base = path.basename(first).toLowerCase();
+  let spec: string | undefined;
+  let runnerLabel = '';
+
+  if (base === 'npx' || base === 'npx.cmd' || base === 'bunx' || base === 'pnpx') {
+    runnerLabel = base.replace(/\.cmd$/, '');
+    spec = firstPositional(server.args);
+  } else if (base === 'uvx') {
+    runnerLabel = 'uvx';
+    spec = firstPositional(server.args);
+  } else if (base === 'uv' && server.args[0] === 'tool' && server.args[1] === 'run') {
+    runnerLabel = 'uvx';
+    spec = firstPositional(server.args.slice(2));
+  } else if (base === 'pipx' && server.args[0] === 'run') {
+    runnerLabel = 'pipx run';
+    spec = firstPositional(server.args.slice(1));
+  }
+
+  if (!spec) return;
+  if (isPinnedPackageSpec(spec, runnerLabel)) return;
+
+  const autoYes = server.args.includes('-y') || server.args.includes('--yes');
+  const suffix = autoYes ? ' -y' : '';
+  ctx.findings.push(
+    createFinding('AGENT-007', {
+      file: ctx.display,
+      line: server.line,
+      message: `MCP server "${server.name}" runs unpinned package "${spec}" via ${runnerLabel}${suffix}; any newly published version runs automatically.`,
+    }),
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Credential entries (MCP env/headers, Claude settings env, Codex env)
+// -----------------------------------------------------------------------------
+
+function isSensitiveCredentialKey(key: string): boolean {
+  const k = key.trim();
+  if (
+    /(?:^|[_-])(?:api[_-]?key|apikey|token|secret|password|passwd|pwd|credential|credentials|access[_-]?key|secret[_-]?key|private[_-]?key|service[_-]?role[_-]?key|authorization)(?:$|[_-])/i.test(
+      k,
+    )
+  ) {
+    return true;
+  }
+  return /(?:api[_-]?key|token|secret|password|passwd|private[_-]?key)$/i.test(k);
+}
+
+function isPlaceholderCredential(value: string): boolean {
+  const v = value.trim();
+  if (v.length < 8) return true;
+  const lower = v.toLowerCase();
+  if (
+    /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$[A-Za-z_][A-Za-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|<[^>]+>|\[[^\]]+\])$/.test(
+      v,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:your[_-]|my[_-]|example|sample|dummy|fake|test|placeholder|changeme|change_me|todo|none|null|true|false|undefined|redacted|xxx|\.\.\.)/i.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+  if (/^[x*.\-_]{8,}$/.test(lower)) return true;
+  if (/^https?:\/\//i.test(v)) return true;
+  return false;
+}
+
+function checkCredentialEntries(
+  entries: readonly CredentialEntry[],
+  serverName: string | null,
+  ctx: AgentConfigContext,
+): void {
+  for (const entry of entries) {
+    if (typeof entry.value !== 'string') continue;
+    if (!isSensitiveCredentialKey(entry.key)) continue;
+    if (isPlaceholderCredential(entry.value)) continue;
+    const hasProviderSecret = ctx.findings.some(
+      (finding) =>
+        finding.file === ctx.display &&
+        finding.line === entry.line &&
+        finding.category === 'secrets' &&
+        finding.ruleId !== 'SEC-011',
+    );
+    if (hasProviderSecret) continue;
+    const rawForMask = entry.value.trim().replace(/^Bearer\s+/i, '');
+    ctx.findings.push(
+      createFinding('AGENT-006', {
+        file: ctx.display,
+        line: entry.line,
+        match: maskSecret(rawForMask),
+        message: `${serverName ? `MCP server "${serverName}"` : 'Agent config'} stores a plaintext credential in "${entry.key}".`,
+      }),
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Codex config.toml (minimal line-based TOML subset)
+// -----------------------------------------------------------------------------
+
+interface CodexConfig {
+  approvalPolicy?: { value: string; line: number };
+  sandboxMode?: { value: string; line: number };
+  servers: Map<string, CodexServerDef>;
+}
+
+interface CodexServerDef {
+  name: string;
+  line: number;
+  command?: { value: string; line: number };
+  args?: { value: string[]; line: number };
+  url?: { value: string; line: number };
+  env: CredentialEntry[];
+}
+
+function stripTomlComment(line: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function splitTopLevel(input: string, separator: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i] ?? '';
+    if (quote) {
+      current += ch;
+      if (quote === '"' && ch === '\\') {
+        current += input[i + 1] ?? '';
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '[' || ch === '{') depth += 1;
+    if (ch === ']' || ch === '}') depth -= 1;
+    if (ch === separator && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0 || parts.length > 0) parts.push(current);
+  return parts;
+}
+
+function splitKeyValue(input: string): [string, string] | undefined {
+  let quote: string | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '=') {
+      const key = input.slice(0, i).trim();
+      const value = input.slice(i + 1).trim();
+      if (key.length === 0) return undefined;
+      return [unquoteTomlKey(key), value];
+    }
+  }
+  return undefined;
+}
+
+function unquoteTomlKey(key: string): string {
+  if (
+    key.length >= 2 &&
+    ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'")))
+  ) {
+    return key.slice(1, -1);
+  }
+  return key;
+}
+
+function parseQuotedTomlString(raw: string): { value: string; rest: string } | undefined {
+  const quote = raw[0];
+  if (quote !== '"' && quote !== "'") return undefined;
+  let out = '';
+  for (let i = 1; i < raw.length; i += 1) {
+    const ch = raw[i] ?? '';
+    if (quote === '"' && ch === '\\') {
+      const next = raw[i + 1] ?? '';
+      if (next === 'n') out += '\n';
+      else if (next === 't') out += '\t';
+      else if (next === 'r') out += '\r';
+      else out += next;
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      return { value: out, rest: raw.slice(i + 1) };
+    }
+    out += ch;
+  }
+  return undefined;
+}
+
+type TomlValue = string | string[] | Record<string, string>;
+
+function parseTomlValue(raw: string): TomlValue | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const first = trimmed[0];
+
+  if (first === '"' || first === "'") {
+    return parseQuotedTomlString(trimmed)?.value;
+  }
+
+  if (first === '[') {
+    if (!trimmed.endsWith(']')) return undefined;
+    const inner = trimmed.slice(1, -1).trim();
+    if (inner.length === 0) return [];
+    const items: string[] = [];
+    for (const part of splitTopLevel(inner, ',')) {
+      const value = parseTomlValue(part);
+      if (typeof value === 'string') items.push(value);
+    }
+    return items;
+  }
+
+  if (first === '{') {
+    if (!trimmed.endsWith('}')) return undefined;
+    const inner = trimmed.slice(1, -1).trim();
+    const table: Record<string, string> = {};
+    if (inner.length === 0) return table;
+    for (const part of splitTopLevel(inner, ',')) {
+      const kv = splitKeyValue(part.trim());
+      if (!kv) continue;
+      const value = parseTomlValue(kv[1]);
+      if (typeof value === 'string') table[kv[0]] = value;
+    }
+    return table;
+  }
+
+  return trimmed;
+}
+
+function getOrCreateCodexServer(
+  servers: Map<string, CodexServerDef>,
+  name: string,
+  line: number,
+): CodexServerDef {
+  let server = servers.get(name);
+  if (!server) {
+    server = { name, line, env: [] };
+    servers.set(name, server);
+  }
+  return server;
+}
+
+function parseCodexToml(text: string): CodexConfig {
+  const config: CodexConfig = { servers: new Map() };
+  const lines = text.split(/\r?\n/);
+  let section = '';
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const trimmed = stripTomlComment(lines[i] ?? '').trim();
+    if (trimmed.length === 0) continue;
+
+    const heading = /^\[\[?([^\]]+)\]\]?$/.exec(trimmed);
+    if (heading) {
+      section = (heading[1] ?? '').trim();
+      if (section.startsWith('mcp_servers.')) {
+        const rest = section.slice('mcp_servers.'.length);
+        const dot = rest.indexOf('.');
+        const name = dot === -1 ? rest : rest.slice(0, dot);
+        getOrCreateCodexServer(config.servers, name, lineNo);
+      }
+      continue;
+    }
+
+    const kv = splitKeyValue(trimmed);
+    if (!kv) continue;
+    const [key, rawValue] = kv;
+
+    if (section === '') {
+      const value = parseTomlValue(rawValue);
+      if (typeof value !== 'string') continue;
+      if (key === 'approval_policy') config.approvalPolicy = { value, line: lineNo };
+      if (key === 'sandbox_mode') config.sandboxMode = { value, line: lineNo };
+      continue;
+    }
+
+    if (!section.startsWith('mcp_servers.')) continue;
+    const rest = section.slice('mcp_servers.'.length);
+    const dot = rest.indexOf('.');
+    const name = dot === -1 ? rest : rest.slice(0, dot);
+    const sub = dot === -1 ? '' : rest.slice(dot + 1);
+    const server = getOrCreateCodexServer(config.servers, name, lineNo);
+
+    if (sub === 'env' || sub.startsWith('env.')) {
+      const value = parseTomlValue(rawValue);
+      if (typeof value === 'string') {
+        server.env.push({ key, value, line: lineNo });
+      }
+      continue;
+    }
+    if (sub !== '') continue;
+
+    if (key === 'command') {
+      const value = parseTomlValue(rawValue);
+      if (typeof value === 'string') server.command = { value, line: lineNo };
+    } else if (key === 'args') {
+      const value = parseTomlValue(rawValue);
+      if (Array.isArray(value)) server.args = { value, line: lineNo };
+    } else if (key === 'url') {
+      const value = parseTomlValue(rawValue);
+      if (typeof value === 'string') server.url = { value, line: lineNo };
+    } else if (key === 'env') {
+      const value = parseTomlValue(rawValue);
+      if (isRecord(value)) {
+        for (const [envKey, envValue] of Object.entries(value)) {
+          if (typeof envValue === 'string') {
+            server.env.push({ key: envKey, value: envValue, line: lineNo });
+          }
+        }
+      }
+    }
+  }
+
+  return config;
+}
+
+function checkCodexToml(text: string, ctx: AgentConfigContext): void {
+  const config = parseCodexToml(text);
+
+  if (config.approvalPolicy && config.approvalPolicy.value.toLowerCase() === 'never') {
+    ctx.findings.push(
+      createFinding('AGENT-002', {
+        file: ctx.display,
+        line: config.approvalPolicy.line,
+        message: 'approval_policy = "never" lets Codex execute commands without confirmation.',
+      }),
+    );
+  }
+
+  if (config.sandboxMode && config.sandboxMode.value.toLowerCase() === 'danger-full-access') {
+    ctx.findings.push(
+      createFinding('AGENT-003', {
+        file: ctx.display,
+        line: config.sandboxMode.line,
+        message: 'sandbox_mode = "danger-full-access" gives Codex unrestricted filesystem and network access.',
+      }),
+    );
+  }
+
+  for (const srv of config.servers.values()) {
+    const server: McpServerDef = {
+      name: srv.name,
+      line: srv.line,
+      ...(srv.command ? { command: srv.command.value } : {}),
+      args: srv.args?.value ?? [],
+      ...(srv.url ? { url: srv.url.value, urlLine: srv.url.line } : {}),
+      env: srv.env,
+      headers: [],
+    };
+    checkMcpServer(server, ctx);
+  }
+}
