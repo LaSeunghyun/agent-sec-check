@@ -16,9 +16,15 @@ function globToRegExp(glob: string): RegExp {
     const ch = glob[i] ?? '';
     if (ch === '*') {
       if (glob[i + 1] === '*') {
-        regex += '.*';
-        i += 1;
-        if (glob[i + 1] === '/') i += 1;
+        if (glob[i + 2] === '/') {
+          // "**/" matches zero or more directories (at the start or in the middle)
+          regex += '(?:.*/)?';
+          i += 2;
+        } else {
+          // A trailing "**" (or any other "**") matches everything inside
+          regex += '.*';
+          i += 1;
+        }
       } else {
         regex += '[^/]*';
       }
@@ -33,25 +39,42 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${regex}$`);
 }
 
-function matchesGitignorePattern(pattern: string, relPath: string): boolean {
-  let p = pattern.trim();
-  if (p.length === 0) return false;
-  if (p.endsWith('/')) return false; // directory-only patterns never match a file
+interface GitignorePatternMatch {
+  /** the pattern matches the file at relFromDir itself */
+  file: boolean;
+  /** the pattern matches one of the file's parent directories */
+  dir: boolean;
+}
 
-  const basename = relPath.split('/').pop() ?? relPath;
+/**
+ * Match one .gitignore pattern against a file path (relative to the .gitignore
+ * directory) the way git does: directory-only patterns (trailing "/") and
+ * patterns naming a directory cover every file below it, a pattern with no
+ * slash (other than a trailing one) matches at any depth, and any slash
+ * (including a leading one) anchors the pattern to the .gitignore directory.
+ */
+function matchGitignorePattern(pattern: string, relFromDir: string): GitignorePatternMatch {
+  const none: GitignorePatternMatch = { file: false, dir: false };
+  const dirOnly = pattern.endsWith('/');
+  let p = dirOnly ? pattern.replace(/\/+$/, '') : pattern;
+  if (p.length === 0) return none;
 
-  // "**/foo" matches foo at any depth (including the root)
-  if (p.startsWith('**/')) {
-    p = p.slice(3);
-  }
+  // A slash anywhere (leading or in the middle) anchors the pattern; strip the
+  // leading one before building the regex but remember that it was anchored.
+  const anchoredToRoot = p.includes('/');
+  if (p.startsWith('/')) p = p.slice(1);
+  if (p.length === 0) return none;
+  const regex = globToRegExp(p);
+  const matches = (candidate: string): boolean =>
+    regex.test(anchoredToRoot ? candidate : (candidate.split('/').pop() ?? candidate));
 
-  const anchored = p.startsWith('/');
-  if (anchored) p = p.slice(1);
-
-  if (p.includes('/')) {
-    return globToRegExp(p).test(relPath);
-  }
-  return globToRegExp(p).test(basename);
+  const parts = relFromDir.split('/');
+  parts.pop();
+  const dir = parts.some((_, index) => matches(parts.slice(0, index + 1).join('/')));
+  return {
+    file: !dirOnly && matches(relFromDir),
+    dir,
+  };
 }
 
 function isIgnoredByGitignore(
@@ -71,7 +94,8 @@ function isIgnoredByGitignore(
     }
   }
 
-  let ignored = false;
+  let fileIgnored = false;
+  let dirExcluded = false;
   for (const dir of chain) {
     const giRel = dir ? `${dir}/.gitignore` : '.gitignore';
     const giFile = files.find((file) => file.relPath === giRel);
@@ -98,12 +122,23 @@ function isIgnoredByGitignore(
       } else if (pattern.startsWith('\\#') || pattern.startsWith('\\!')) {
         pattern = pattern.slice(1);
       }
-      if (matchesGitignorePattern(pattern, relFromDir)) {
-        ignored = !negated;
+      if (pattern.length === 0) continue;
+
+      const match = matchGitignorePattern(pattern, relFromDir);
+      if (!match.file && !match.dir) continue;
+      if (negated) {
+        if (match.dir) dirExcluded = false;
+        // git cannot re-include a file whose parent directory is excluded
+        if (match.file && !dirExcluded) fileIgnored = false;
+      } else {
+        if (match.dir) dirExcluded = true;
+        if (match.file) fileIgnored = true;
       }
     }
+    // git never reads a .gitignore inside an excluded directory
+    if (dirExcluded) break;
   }
-  return ignored;
+  return dirExcluded || fileIgnored;
 }
 
 function isTrackedByGit(projectDir: string, relPath: string): boolean {

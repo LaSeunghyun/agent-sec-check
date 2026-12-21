@@ -316,7 +316,7 @@ The scanner discards the raw value after masking; source lines are never echoed 
 
 - `agent-sec-check` is **read-only and offline**: it reports issues, it does not fix them or rotate credentials, and it never verifies whether a found key is still live.
 - Detection is pattern- and heuristic-based (line-oriented regex plus a minimal TOML subset parser for Codex configs). Encrypted secrets, binary files, files over 1 MB, lock files, and vendored directories are skipped.
-- `.gitignore` matching implements the common pattern subset (`*`, `**`, `?`, leading `/`, `!` negation) rather than full git edge cases; tracked-file detection uses `git ls-files` when git is available.
+- `.gitignore` matching implements the common pattern subset (`*`, `**`, `?`, directory patterns such as `secrets/`, leading `/`, `!` negation) rather than full git edge cases (character classes and escaped spaces are not parsed); tracked-file detection uses `git ls-files` when git is available.
 - Home-directory scanning only reads the specific config paths listed above.
 
 ---
