@@ -88,6 +88,89 @@ test('handles nested .env files and nested .gitignore files', () => {
   assert.equal(findingsByRule(nestedCovered, 'ENV-001').length, 0);
 });
 
+test('honors directory-only patterns and patterns naming a directory', () => {
+  const cases: Array<[string, string]> = [
+    ['secrets/\n', 'secrets/.env'],
+    ['/secrets/\n', 'secrets/.env'],
+    ['apps/web/\n', 'apps/web/.env'],
+    ['web/\n', 'apps/web/.env'],
+    ['secrets\n', 'secrets/.env'],
+    ['apps/web\n', 'apps/web/.env'],
+    ['**/secrets/\n', 'apps/secrets/.env'],
+  ];
+  for (const [gitignore, envFile] of cases) {
+    const result = scanFixture({ '.gitignore': gitignore, [envFile]: 'APP_MODE=development\n' });
+    assert.equal(
+      findingsByRule(result, 'ENV-001').length,
+      0,
+      `pattern "${gitignore.trim()}" should ignore ${envFile}`,
+    );
+  }
+
+  // An anchored directory pattern only covers the root directory.
+  const anchored = scanFixture({
+    '.gitignore': '/secrets/\n',
+    'apps/secrets/.env': 'APP_MODE=development\n',
+  });
+  const anchoredFindings = findingsByRule(anchored, 'ENV-001');
+  assert.equal(anchoredFindings.length, 1);
+  assert.equal(anchoredFindings[0]?.file, 'apps/secrets/.env');
+});
+
+test('handles ** segments in the middle of a pattern', () => {
+  const cases: Array<[string, string]> = [
+    ['**/web/.env\n', 'apps/web/.env'],
+    ['**/foo\n', 'app/foo/x/.env'],
+    ['a/**/b.env\n', 'a/b.env'],
+    ['a/**/b.env\n', 'a/x/y/b.env'],
+    ['app/foo/**\n', 'app/foo/.env'],
+  ];
+  for (const [gitignore, envFile] of cases) {
+    const result = scanFixture({ '.gitignore': gitignore, [envFile]: 'APP_MODE=development\n' });
+    assert.equal(
+      findingsByRule(result, 'ENV-001').length,
+      0,
+      `pattern "${gitignore.trim()}" should ignore ${envFile}`,
+    );
+  }
+});
+
+test('a leading slash anchors the pattern to the .gitignore directory', () => {
+  const result = scanFixture({
+    '.gitignore': '/.env\n',
+    '.env': 'APP_MODE=root\n',
+    'sub/.env': 'APP_MODE=sub\n',
+  });
+  const findings = findingsByRule(result, 'ENV-001');
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0]?.file, 'sub/.env');
+});
+
+test('negation cannot re-include a file inside an excluded directory', () => {
+  const excluded = scanFixture({
+    '.gitignore': 'secrets/\n!secrets/.env\n',
+    'secrets/.env': 'APP_MODE=development\n',
+  });
+  assert.equal(findingsByRule(excluded, 'ENV-001').length, 0);
+
+  // Only the directory's contents are excluded here, so the negation works.
+  const reIncluded = scanFixture({
+    '.gitignore': 'secrets/*\n!secrets/.env\n',
+    'secrets/.env': 'APP_MODE=development\n',
+  });
+  const reIncludedFindings = findingsByRule(reIncluded, 'ENV-001');
+  assert.equal(reIncludedFindings.length, 1);
+  assert.equal(reIncludedFindings[0]?.file, 'secrets/.env');
+});
+
+test('nested .gitignore directory patterns apply inside that directory', () => {
+  const result = scanFixture({
+    'sub/.gitignore': 'secrets/\n',
+    'sub/secrets/.env': 'APP_MODE=development\n',
+  });
+  assert.equal(findingsByRule(result, 'ENV-001').length, 0);
+});
+
 test('ignores .env.example, .env.sample and .env.template', () => {
   const result = scanFixture({
     '.env.example': 'APP_MODE=development\n',
