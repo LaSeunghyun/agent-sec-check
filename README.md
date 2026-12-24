@@ -234,7 +234,7 @@ Summary: 0 findings (critical 0, high 0, medium 0, low 0)
 | `AGENT-004` | high | Wildcard tool permissions in `permissions.allow` (`Bash(*)`, `Bash`, `*`, `Edit(*)`, ...) |
 | `AGENT-005` | high | Pre-approved dangerous shell commands (`rm -rf`, `sudo`, `curl \| sh`, `chmod 777`, force push, ...) |
 | `AGENT-006` | high | Plaintext credential in MCP `env` / `headers` or agent `env` (masked) |
-| `AGENT-007` | medium | Unpinned MCP launcher package (`npx -y pkg`, `pkg@latest`, `uvx pkg`, `pipx run pkg`) |
+| `AGENT-007` | medium | Unpinned MCP launcher package (`npx -y pkg`, `pkg@latest`, `uvx pkg`, `pipx run pkg`), including a launcher written inline in `command` or wrapped in Windows `cmd /c` |
 | `AGENT-008` | medium | Remote MCP server over unencrypted `http://` (non-localhost) |
 | `AGENT-009` | high | MCP command or Claude hook that pipes remote content to a shell (`curl \| sh`, `wget \| bash`, `sh -c "curl ..."`, `eval "$(curl ...)"`) |
 | `AGENT-010` | high | Agent config file writable by group or others (`chmod 600` recommended) |
@@ -315,7 +315,7 @@ The scanner discards the raw value after masking; source lines are never echoed 
 ## Limitations
 
 - `agent-sec-check` is **read-only and offline**: it reports issues, it does not fix them or rotate credentials, and it never verifies whether a found key is still live.
-- Detection is pattern- and heuristic-based (line-oriented regex plus a minimal TOML subset parser for Codex configs). Encrypted secrets, binary files, files over 1 MB, lock files, and vendored directories are skipped.
+- Detection is pattern- and heuristic-based (line-oriented regex plus a minimal TOML subset parser for Codex configs; the TOML subset covers tables, inline tables, and single- or multi-line arrays). Encrypted secrets, binary files, files over 1 MB, lock files, and vendored directories are skipped.
 - `.gitignore` matching implements the common pattern subset (`*`, `**`, `?`, directory patterns such as `secrets/`, leading `/`, `!` negation) rather than full git edge cases (character classes and escaped spaces are not parsed); tracked-file detection uses `git ls-files` when git is available.
 - Home-directory scanning only reads the specific config paths listed above.
 

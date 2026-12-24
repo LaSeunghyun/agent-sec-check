@@ -458,3 +458,128 @@ test('does not report a clean MCP config with a pinned server and placeholder en
   // a bare high-entropy string without a sensitive key is not a finding
   assert.equal(result.findings.length, 0);
 });
+
+test('detects unpinned MCP launchers in inline commands and Windows cmd wrappers', () => {
+  const mcp = {
+    mcpServers: {
+      inlineNpx: { command: 'npx -y @modelcontextprotocol/server-github' },
+      inlineUvx: { command: 'uvx mcp-server-git' },
+      cmdWrapper: {
+        command: 'cmd',
+        args: ['/c', 'npx', '-y', '@modelcontextprotocol/server-github'],
+      },
+      cmdExeWrapper: {
+        command: 'cmd.exe',
+        args: ['/k', 'npx', '-y', 'some-mcp-server@latest'],
+      },
+      winPath: {
+        command: 'C:\\nodejs\\npx.cmd',
+        args: ['-y', 'win-unpinned-server'],
+      },
+      pinnedInline: { command: 'npx -y @modelcontextprotocol/server-github@1.2.3' },
+      pinnedCmd: {
+        command: 'cmd',
+        args: ['/c', 'npx', '-y', '@modelcontextprotocol/server-github@1.2.3'],
+      },
+      plainCmd: { command: 'cmd', args: ['/c', 'echo', 'hello'] },
+    },
+  };
+  const result = scanFixture({ '.mcp.json': JSON.stringify(mcp, null, 2) });
+  const unpinned = findingsByRule(result, 'AGENT-007');
+  assert.equal(unpinned.length, 5);
+  const hasFinding = (server: string, pkg: string): boolean =>
+    unpinned.some((f) => f.message.includes(`"${server}"`) && f.message.includes(`package "${pkg}"`));
+  assert.ok(hasFinding('inlineNpx', '@modelcontextprotocol/server-github'));
+  assert.ok(hasFinding('inlineUvx', 'mcp-server-git'));
+  assert.ok(hasFinding('cmdWrapper', '@modelcontextprotocol/server-github'));
+  assert.ok(hasFinding('cmdExeWrapper', 'some-mcp-server@latest'));
+  assert.ok(hasFinding('winPath', 'win-unpinned-server'));
+  assert.equal(unpinned.some((f) => f.message.includes('"pinnedInline"')), false);
+  assert.equal(unpinned.some((f) => f.message.includes('"pinnedCmd"')), false);
+  assert.equal(unpinned.some((f) => f.message.includes('"plainCmd"')), false);
+  const cmdMessages = unpinned
+    .filter((f) => f.message.includes('cmdWrapper') || f.message.includes('cmdExeWrapper'))
+    .map((f) => f.message)
+    .join('\n');
+  assert.match(cmdMessages, /via npx -y;/);
+});
+
+test('resolves the package from --package= and --from= flags when checking pinning', () => {
+  const mcp = {
+    mcpServers: {
+      pinnedPackageEquals: {
+        command: 'npx',
+        args: ['-y', '--package=@modelcontextprotocol/server-github@1.2.3', 'server-github'],
+      },
+      unpinnedPackageEquals: {
+        command: 'npx',
+        args: ['-y', '--package=@modelcontextprotocol/server-github', 'server-github'],
+      },
+      pinnedFromEquals: {
+        command: 'uvx',
+        args: ['--from=mcp-server-git==0.6.2', 'mcp-server-git'],
+      },
+      unpinnedFromEquals: {
+        command: 'uvx',
+        args: ['--from=mcp-server-git', 'mcp-server-git'],
+      },
+    },
+  };
+  const result = scanFixture({ '.mcp.json': JSON.stringify(mcp, null, 2) });
+  const unpinned = findingsByRule(result, 'AGENT-007');
+  assert.equal(unpinned.length, 2);
+  assert.ok(
+    unpinned.some(
+      (f) =>
+        f.message.includes('"unpinnedPackageEquals"') &&
+        f.message.includes('package "@modelcontextprotocol/server-github"'),
+    ),
+  );
+  assert.ok(
+    unpinned.some(
+      (f) =>
+        f.message.includes('"unpinnedFromEquals"') && f.message.includes('package "mcp-server-git"'),
+    ),
+  );
+  assert.equal(unpinned.some((f) => f.message.includes('"pinnedPackageEquals"')), false);
+  assert.equal(unpinned.some((f) => f.message.includes('"pinnedFromEquals"')), false);
+});
+
+test('parses multi-line Codex args arrays for unpinned and broad-path checks', () => {
+  const rawToken = fakeMcpCredential();
+  const toml = [
+    '[mcp_servers.fs]',
+    'command = "npx"',
+    'args = [',
+    '  "-y",',
+    '  "@modelcontextprotocol/server-filesystem", # unpinned on purpose',
+    '  "/",',
+    ']',
+    '',
+    '[mcp_servers.fs.env]',
+    'FS_TOKEN = "' + rawToken + '"',
+    '',
+    '[mcp_servers.docs]',
+    'command = "npx"',
+    'args = [',
+    '  "-y",',
+    '  "@modelcontextprotocol/server-filesystem@2025.1.14",',
+    '  "/tmp/docs",',
+    ']',
+  ].join('\n');
+
+  const result = scanFixture({ '.codex/config.toml': toml });
+  const unpinned = findingsByRule(result, 'AGENT-007');
+  assert.equal(unpinned.length, 1);
+  assert.match(unpinned[0]?.message ?? '', /package "@modelcontextprotocol\/server-filesystem"/);
+
+  const broad = findingsByRule(result, 'AGENT-012');
+  assert.equal(broad.length, 1);
+  assert.match(broad[0]?.message ?? '', /exposes the broad path "\/"/);
+
+  // The parser resumes correctly after a multi-line array (env table follows it).
+  const credential = findingsByRule(result, 'AGENT-006');
+  assert.equal(credential.length, 1);
+  assert.equal(credential[0]?.match, `mc***...${rawToken.slice(-4)}`);
+  assert.equal(JSON.stringify(result).includes(rawToken), false);
+});

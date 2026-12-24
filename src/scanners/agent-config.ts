@@ -548,13 +548,24 @@ function checkMcpServer(server: McpServerDef, ctx: AgentConfigContext): void {
   checkCredentialEntries([...server.env, ...server.headers], server.name, ctx);
 }
 
+const PACKAGE_FLAGS = new Set(['-p', '--package', '--from']);
+
 function firstPositional(args: readonly string[]): string | undefined {
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     if (token === undefined) break;
     if (token === '--') return args[i + 1];
     if (token.startsWith('-')) {
-      if (token === '-p' || token === '--package' || token === '--from') {
+      const eq = token.indexOf('=');
+      if (eq !== -1) {
+        // Attached-value form, e.g. --package=@scope/pkg@1.2.3 or --from=pkg.
+        if (PACKAGE_FLAGS.has(token.slice(0, eq))) {
+          const value = token.slice(eq + 1);
+          if (value.length > 0) return value;
+        }
+        continue;
+      }
+      if (PACKAGE_FLAGS.has(token)) {
         const next = args[i + 1];
         if (next) return next;
       }
@@ -594,33 +605,68 @@ function isPinnedPackageSpec(spec: string, runner: string): boolean {
   return true;
 }
 
+function executableBase(token: string): string {
+  // Treat both path separators so C:\nodejs\npx.cmd resolves like /usr/bin/npx.
+  const normalized = token.replace(/\\/g, '/');
+  const last = normalized.split('/').pop() ?? normalized;
+  return last.toLowerCase();
+}
+
+const WINDOWS_SHELLS = new Set(['cmd', 'cmd.exe']);
+
+/**
+ * Split an MCP server's command and args into the executable and the arguments
+ * that follow it. Tokens written into `command` itself ("npx -y pkg") and a
+ * Windows `cmd /c` (or `cmd.exe /c`, `/k`) wrapper are unwrapped so the
+ * launcher is inspected the same way as a bare `npx` with `args`.
+ */
+function launcherTokens(server: McpServerDef): { executable: string; args: string[] } | undefined {
+  const rawCommand = (server.command ?? '').trim();
+  if (rawCommand.length === 0) return undefined;
+  const commandTokens = rawCommand.split(/\s+/);
+  let executable = commandTokens[0] ?? '';
+  let args = [...commandTokens.slice(1), ...server.args];
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    if (!WINDOWS_SHELLS.has(executableBase(executable))) break;
+    const flag = (args[0] ?? '').toLowerCase();
+    if (flag !== '/c' && flag !== '/k') break;
+    const rest = args.slice(1);
+    const next = rest[0];
+    if (next === undefined) break;
+    executable = next;
+    args = rest.slice(1);
+  }
+
+  return { executable, args };
+}
+
 function checkUnpinnedRunner(server: McpServerDef, ctx: AgentConfigContext): void {
-  const rawCommand = server.command ?? '';
-  if (rawCommand.trim().length === 0) return;
-  const commandTokens = rawCommand.trim().split(/\s+/);
-  const first = commandTokens[0] ?? '';
-  const base = path.basename(first).toLowerCase();
+  const launch = launcherTokens(server);
+  if (!launch) return;
+  const base = executableBase(launch.executable);
+  const args = launch.args;
   let spec: string | undefined;
   let runnerLabel = '';
 
   if (base === 'npx' || base === 'npx.cmd' || base === 'bunx' || base === 'pnpx') {
     runnerLabel = base.replace(/\.cmd$/, '');
-    spec = firstPositional(server.args);
+    spec = firstPositional(args);
   } else if (base === 'uvx') {
     runnerLabel = 'uvx';
-    spec = firstPositional(server.args);
-  } else if (base === 'uv' && server.args[0] === 'tool' && server.args[1] === 'run') {
+    spec = firstPositional(args);
+  } else if (base === 'uv' && args[0] === 'tool' && args[1] === 'run') {
     runnerLabel = 'uvx';
-    spec = firstPositional(server.args.slice(2));
-  } else if (base === 'pipx' && server.args[0] === 'run') {
+    spec = firstPositional(args.slice(2));
+  } else if (base === 'pipx' && args[0] === 'run') {
     runnerLabel = 'pipx run';
-    spec = firstPositional(server.args.slice(1));
+    spec = firstPositional(args.slice(1));
   }
 
   if (!spec) return;
   if (isPinnedPackageSpec(spec, runnerLabel)) return;
 
-  const autoYes = server.args.includes('-y') || server.args.includes('--yes');
+  const autoYes = args.includes('-y') || args.includes('--yes');
   const suffix = autoYes ? ' -y' : '';
   ctx.findings.push(
     createFinding('AGENT-007', {
@@ -884,6 +930,37 @@ function getOrCreateCodexServer(
   return server;
 }
 
+/**
+ * True when a TOML value that starts with `[` or `{` has all of its brackets
+ * closed (outside strings). Strings and bare values are always complete.
+ */
+function isTomlValueComplete(raw: string): boolean {
+  const trimmed = raw.trim();
+  const first = trimmed[0];
+  if (first !== '[' && first !== '{') return true;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ']' || ch === '}') {
+      depth -= 1;
+    }
+  }
+  return quote === null && depth <= 0;
+}
+
 function parseCodexToml(text: string): CodexConfig {
   const config: CodexConfig = { servers: new Map() };
   const lines = text.split(/\r?\n/);
@@ -908,7 +985,20 @@ function parseCodexToml(text: string): CodexConfig {
 
     const kv = splitKeyValue(trimmed);
     if (!kv) continue;
-    const [key, rawValue] = kv;
+    const [key, initialValue] = kv;
+    let rawValue = initialValue;
+
+    // TOML arrays and inline tables may span several lines. Collect the
+    // continuation lines (comments stripped) until the brackets balance.
+    if (!isTomlValueComplete(rawValue)) {
+      let joined = rawValue;
+      while (i + 1 < lines.length && !isTomlValueComplete(joined)) {
+        i += 1;
+        const continuation = stripTomlComment(lines[i] ?? '').trim();
+        if (continuation.length > 0) joined = `${joined} ${continuation}`;
+      }
+      rawValue = joined;
+    }
 
     if (section === '') {
       const value = parseTomlValue(rawValue);
