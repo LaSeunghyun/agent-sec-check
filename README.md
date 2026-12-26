@@ -33,7 +33,7 @@ Checking all of this by hand across `~/.claude`, `~/.codex`, and every repo is t
   - Risky permission modes (`bypassPermissions`, `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`)
   - Wildcard and dangerous `allow` rules (`Bash(*)`, `Bash(rm -rf *)`, `sudo`, `curl | sh`, ...)
   - Hardcoded credentials in MCP `env` / `headers` and agent `env` blocks
-  - Unpinned MCP launchers (`npx -y pkg` without a version, `pkg@latest`, `uvx pkg`)
+  - Unpinned MCP launchers (`npx -y pkg` without a version, `pkg@latest`, `uvx pkg`, and the same via `pnpm dlx`, `yarn dlx`, `bun x`, `npm exec`, `pipx run`)
   - Unencrypted `http://` remote MCP URLs, pipe-to-shell commands and hooks
   - Broad filesystem grants (`additionalDirectories`, filesystem MCP servers rooted at `/` or `$HOME`)
   - Config files writable by group/others (`chmod 600` fix)
@@ -234,7 +234,7 @@ Summary: 0 findings (critical 0, high 0, medium 0, low 0)
 | `AGENT-004` | high | Wildcard tool permissions in `permissions.allow` (`Bash(*)`, `Bash`, `*`, `Edit(*)`, ...) |
 | `AGENT-005` | high | Pre-approved dangerous shell commands (`rm -rf`, `sudo`, `curl \| sh`, `chmod 777`, force push, ...) |
 | `AGENT-006` | high | Plaintext credential in MCP `env` / `headers` or agent `env` (masked) |
-| `AGENT-007` | medium | Unpinned MCP launcher package (`npx -y pkg`, `pkg@latest`, `uvx pkg`, `pipx run pkg`), including a launcher written inline in `command` or wrapped in Windows `cmd /c` |
+| `AGENT-007` | medium | Unpinned MCP launcher package (`npx -y pkg`, `pkg@latest`, `pnpm dlx pkg`, `yarn dlx pkg`, `bun x pkg`, `npm exec pkg`, `uvx pkg`, `pipx run pkg`), including a launcher written inline in `command` or wrapped in Windows `cmd /c` |
 | `AGENT-008` | medium | Remote MCP server over unencrypted `http://` (non-localhost) |
 | `AGENT-009` | high | MCP command or Claude hook that pipes remote content to a shell (`curl \| sh`, `wget \| bash`, `sh -c "curl ..."`, `eval "$(curl ...)"`) |
 | `AGENT-010` | high | Agent config file writable by group or others (`chmod 600` recommended) |

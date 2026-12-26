@@ -644,14 +644,27 @@ function launcherTokens(server: McpServerDef): { executable: string; args: strin
 function checkUnpinnedRunner(server: McpServerDef, ctx: AgentConfigContext): void {
   const launch = launcherTokens(server);
   if (!launch) return;
-  const base = executableBase(launch.executable);
+  // Windows wrappers (npx.cmd, pnpm.cmd, bun.exe, ...) resolve to the same runner.
+  const base = executableBase(launch.executable).replace(/\.(?:cmd|exe|bat|ps1)$/, '');
   const args = launch.args;
   let spec: string | undefined;
   let runnerLabel = '';
 
-  if (base === 'npx' || base === 'npx.cmd' || base === 'bunx' || base === 'pnpx') {
-    runnerLabel = base.replace(/\.cmd$/, '');
+  if (base === 'npx' || base === 'bunx' || base === 'pnpx') {
+    runnerLabel = base;
     spec = firstPositional(args);
+  } else if (base === 'pnpm' && args[0] === 'dlx') {
+    runnerLabel = 'pnpm dlx';
+    spec = firstPositional(args.slice(1));
+  } else if (base === 'yarn' && args[0] === 'dlx') {
+    runnerLabel = 'yarn dlx';
+    spec = firstPositional(args.slice(1));
+  } else if (base === 'bun' && args[0] === 'x') {
+    runnerLabel = 'bun x';
+    spec = firstPositional(args.slice(1));
+  } else if (base === 'npm' && args[0] === 'exec') {
+    runnerLabel = 'npm exec';
+    spec = firstPositional(args.slice(1));
   } else if (base === 'uvx') {
     runnerLabel = 'uvx';
     spec = firstPositional(args);

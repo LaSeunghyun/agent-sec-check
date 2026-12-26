@@ -215,6 +215,52 @@ test('detects unpinned MCP launchers and accepts pinned package versions', () =>
   assert.match(messages, /mcp-server-git/);
 });
 
+test('detects unpinned MCP launchers through pnpm dlx, yarn dlx, bun x, and npm exec', () => {
+  const mcp = {
+    mcpServers: {
+      pnpmDlx: { command: 'pnpm', args: ['dlx', '@modelcontextprotocol/server-filesystem', '/tmp/docs'] },
+      yarnDlx: { command: 'yarn', args: ['dlx', 'some-mcp-server@latest'] },
+      bunX: { command: 'bun', args: ['x', 'some-mcp-server'] },
+      npmExec: { command: 'npm', args: ['exec', '-y', 'some-mcp-server'] },
+      winPnpm: { command: 'pnpm.cmd', args: ['dlx', 'win-unpinned-server'] },
+      cmdWrapped: { command: 'cmd', args: ['/c', 'bun', 'x', 'cmd-unpinned-server'] },
+      bunxControl: { command: 'bunx', args: ['bunx-unpinned-server'] },
+      pinnedPnpmDlx: { command: 'pnpm', args: ['dlx', '@upstash/context7-mcp@1.2.3'] },
+      pinnedYarnDlx: { command: 'yarn', args: ['dlx', '@scope/tool@2.0.0'] },
+      pinnedBunX: { command: 'bun', args: ['x', 'some-mcp-server@1.4.2'] },
+      pinnedNpmExec: { command: 'npm', args: ['exec', '-y', '--package=some-mcp-server@1.4.2', 'server'] },
+      localPnpmExec: { command: 'pnpm', args: ['exec', 'eslint'] },
+      localYarnExec: { command: 'yarn', args: ['exec', 'tsc'] },
+      localBunRun: { command: 'bun', args: ['run', 'build'] },
+    },
+  };
+
+  const result = scanFixture({ '.mcp.json': JSON.stringify(mcp, null, 2) });
+  const unpinned = findingsByRule(result, 'AGENT-007');
+  assert.equal(unpinned.length, 7);
+  assert.ok(unpinned.every((f) => f.severity === 'medium'));
+  const messageFor = (server: string): string =>
+    unpinned.find((f) => f.message.includes(`"${server}"`))?.message ?? '';
+  assert.match(messageFor('pnpmDlx'), /package "@modelcontextprotocol\/server-filesystem" via pnpm dlx;/);
+  assert.match(messageFor('yarnDlx'), /package "some-mcp-server@latest" via yarn dlx;/);
+  assert.match(messageFor('bunX'), /package "some-mcp-server" via bun x;/);
+  assert.match(messageFor('npmExec'), /package "some-mcp-server" via npm exec -y;/);
+  assert.match(messageFor('winPnpm'), /package "win-unpinned-server" via pnpm dlx;/);
+  assert.match(messageFor('cmdWrapped'), /package "cmd-unpinned-server" via bun x;/);
+  assert.match(messageFor('bunxControl'), /via bunx;/);
+  for (const name of [
+    'pinnedPnpmDlx',
+    'pinnedYarnDlx',
+    'pinnedBunX',
+    'pinnedNpmExec',
+    'localPnpmExec',
+    'localYarnExec',
+    'localBunRun',
+  ]) {
+    assert.equal(messageFor(name), '', `unexpected finding for ${name}`);
+  }
+});
+
 test('flags unencrypted remote MCP URLs but allows https and localhost', () => {
   const mcp = {
     mcpServers: {
