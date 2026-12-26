@@ -65,7 +65,7 @@ const RULE_LIST: RuleDefinition[] = [
     severity: 'medium',
     category: 'agent-config',
     description:
-      'An MCP server is launched with an unpinned npx/uvx/bunx package, so any newly published version runs automatically.',
+      'An MCP server is launched with an unpinned package runner (npx, bunx, pnpm dlx, yarn dlx, bun x, npm exec, uvx, pipx run), so any newly published version runs automatically.',
     remediation:
       'Pin an exact version (for example @modelcontextprotocol/server-filesystem@2025.1.14) and update it deliberately.',
   },
