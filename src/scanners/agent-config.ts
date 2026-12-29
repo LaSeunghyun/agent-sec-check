@@ -25,7 +25,7 @@ interface AgentConfigContext {
 interface ConfigCandidate {
   absPath: string;
   display: string;
-  kind: 'claude-settings' | 'mcp-json' | 'codex-toml';
+  kind: 'claude-settings' | 'mcp-json' | 'vscode-mcp' | 'codex-toml';
   isHome: boolean;
 }
 
@@ -135,6 +135,24 @@ function collectCandidates(projectDir: string, homeDir: string | null): ConfigCa
       isHome: false,
     },
     {
+      absPath: path.join(projectDir, '.cursor', 'mcp.json'),
+      display: '.cursor/mcp.json',
+      kind: 'mcp-json',
+      isHome: false,
+    },
+    {
+      absPath: path.join(projectDir, '.vscode', 'mcp.json'),
+      display: '.vscode/mcp.json',
+      kind: 'vscode-mcp',
+      isHome: false,
+    },
+    {
+      absPath: path.join(projectDir, '.gemini', 'settings.json'),
+      display: '.gemini/settings.json',
+      kind: 'mcp-json',
+      isHome: false,
+    },
+    {
       absPath: path.join(projectDir, '.codex', 'config.toml'),
       display: '.codex/config.toml',
       kind: 'codex-toml',
@@ -177,6 +195,69 @@ function collectCandidates(projectDir: string, homeDir: string | null): ConfigCa
       {
         absPath: path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
         display: '~/Library/Application Support/Claude/claude_desktop_config.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.cursor', 'mcp.json'),
+        display: '~/.cursor/mcp.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.gemini', 'settings.json'),
+        display: '~/.gemini/settings.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json'),
+        display: '~/.codeium/windsurf/mcp_config.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.config', 'devin', 'mcp_config.json'),
+        display: '~/.config/devin/mcp_config.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(homeDir, '.cline', 'mcp.json'),
+        display: '~/.cline/mcp.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(
+          homeDir,
+          '.config',
+          'Code',
+          'User',
+          'globalStorage',
+          'saoudrizwan.claude-dev',
+          'settings',
+          'cline_mcp_settings.json',
+        ),
+        display:
+          '~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json',
+        kind: 'mcp-json',
+        isHome: true,
+      },
+      {
+        absPath: path.join(
+          homeDir,
+          'Library',
+          'Application Support',
+          'Code',
+          'User',
+          'globalStorage',
+          'saoudrizwan.claude-dev',
+          'settings',
+          'cline_mcp_settings.json',
+        ),
+        display:
+          '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json',
         kind: 'mcp-json',
         isHome: true,
       },
@@ -245,6 +326,9 @@ export function scanAgentConfigs(options: {
       checkClaudeSettings(text, ctx);
     } else if (candidate.kind === 'mcp-json') {
       checkMcpJson(text, ctx);
+    } else if (candidate.kind === 'vscode-mcp') {
+      // VS Code's .vscode/mcp.json uses a top-level "servers" map instead of "mcpServers".
+      checkMcpJson(text, ctx, ['servers']);
     } else {
       checkCodexToml(text, ctx);
     }
@@ -427,16 +511,26 @@ function checkClaudeSettings(text: string, ctx: AgentConfigContext): void {
 // MCP configs (.mcp.json, claude_desktop_config.json, ~/.claude.json)
 // -----------------------------------------------------------------------------
 
-function findMcpServerMaps(node: unknown, out: Record<string, unknown>[]): void {
+function findMcpServerMaps(
+  node: unknown,
+  out: Record<string, unknown>[],
+  mapKeys: readonly string[] = ['mcpServers'],
+): void {
   if (Array.isArray(node)) {
-    for (const item of node) findMcpServerMaps(item, out);
+    for (const item of node) findMcpServerMaps(item, out, mapKeys);
     return;
   }
   if (!isRecord(node)) return;
-  const servers = node['mcpServers'];
-  if (isRecord(servers)) out.push(servers);
+  const serverMaps = new Set<unknown>();
+  for (const key of mapKeys) {
+    const servers = node[key];
+    if (isRecord(servers)) {
+      out.push(servers);
+      serverMaps.add(servers);
+    }
+  }
   for (const value of Object.values(node)) {
-    if (value !== servers) findMcpServerMaps(value, out);
+    if (!serverMaps.has(value)) findMcpServerMaps(value, out, mapKeys);
   }
 }
 
@@ -455,7 +549,11 @@ function recordToEntries(record: unknown, text: string, afterLine: number): Cred
   }));
 }
 
-function checkMcpJson(text: string, ctx: AgentConfigContext): void {
+function checkMcpJson(
+  text: string,
+  ctx: AgentConfigContext,
+  mapKeys: readonly string[] = ['mcpServers'],
+): void {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -463,17 +561,23 @@ function checkMcpJson(text: string, ctx: AgentConfigContext): void {
     return;
   }
   const maps: Record<string, unknown>[] = [];
-  findMcpServerMaps(data, maps);
+  findMcpServerMaps(data, maps, mapKeys);
   for (const map of maps) {
     for (const [name, def] of Object.entries(map)) {
       if (!isRecord(def)) continue;
       const line = findServerLine(text, name);
-      const urlValue =
-        typeof def['url'] === 'string'
-          ? def['url']
-          : typeof def['serverUrl'] === 'string'
-            ? def['serverUrl']
-            : undefined;
+      // Remote endpoint keys across MCP clients: Claude/Cursor/VS Code/Cline use "url",
+      // Windsurf uses "serverUrl", and Gemini CLI uses "httpUrl" (Streamable HTTP).
+      let urlKey: string | undefined;
+      let urlValue: string | undefined;
+      for (const key of ['url', 'serverUrl', 'httpUrl']) {
+        const value = def[key];
+        if (typeof value === 'string') {
+          urlKey = key;
+          urlValue = value;
+          break;
+        }
+      }
       const server: McpServerDef = {
         name,
         line,
@@ -481,8 +585,8 @@ function checkMcpJson(text: string, ctx: AgentConfigContext): void {
         args: Array.isArray(def['args'])
           ? def['args'].filter((arg): arg is string => typeof arg === 'string')
           : [],
-        ...(urlValue !== undefined
-          ? { url: urlValue, urlLine: findLineAfter(text, '"url"', line) }
+        ...(urlValue !== undefined && urlKey !== undefined
+          ? { url: urlValue, urlLine: findLineAfter(text, JSON.stringify(urlKey), line) }
           : {}),
         env: recordToEntries(def['env'], text, line),
         headers: recordToEntries(def['headers'], text, line),
@@ -707,14 +811,18 @@ function isSensitiveCredentialKey(key: string): boolean {
 }
 
 function isPlaceholderCredential(value: string): boolean {
-  const v = value.trim();
+  // Headers commonly carry a variable reference behind a scheme word, e.g.
+  // "Authorization": "Bearer ${env:GITHUB_TOKEN}".
+  const v = value.trim().replace(/^Bearer\s+/i, '');
   if (v.length < 8) return true;
   const lower = v.toLowerCase();
   if (
-    /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$[A-Za-z_][A-Za-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|<[^>]+>|\[[^\]]+\])$/.test(
+    /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|<[^>]+>|\[[^\]]+\])$/.test(
       v,
     )
   ) {
+    // ${VAR}, ${VAR:-default}, ${env:VAR} (Cursor/Windsurf), ${input:id} (VS Code),
+    // `${file:/path}` and $VAR are all resolved by the client at runtime.
     return true;
   }
   if (

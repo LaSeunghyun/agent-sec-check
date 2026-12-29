@@ -29,12 +29,12 @@ Checking all of this by hand across `~/.claude`, `~/.codex`, and every repo is t
 
 ## Features
 
-- **Agent config scan** — Claude Code (`settings.json`, `~/.claude.json`), OpenAI Codex (`config.toml`), MCP configs (`.mcp.json`, `claude_desktop_config.json`), and `CLAUDE.md` / `AGENTS.md`.
+- **Agent config scan** — Claude Code (`settings.json`, `~/.claude.json`), OpenAI Codex (`config.toml`), MCP configs for Claude Desktop (`.mcp.json`, `claude_desktop_config.json`), Cursor (`.cursor/mcp.json`, `~/.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Gemini CLI (`.gemini/settings.json`, `~/.gemini/settings.json`), Windsurf / Devin (`~/.codeium/windsurf/mcp_config.json`, `~/.config/devin/mcp_config.json`), Cline (`~/.cline/mcp.json`, VS Code `cline_mcp_settings.json`), and `CLAUDE.md` / `AGENTS.md`.
   - Risky permission modes (`bypassPermissions`, `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`)
   - Wildcard and dangerous `allow` rules (`Bash(*)`, `Bash(rm -rf *)`, `sudo`, `curl | sh`, ...)
-  - Hardcoded credentials in MCP `env` / `headers` and agent `env` blocks
+  - Hardcoded credentials in MCP `env` / `headers` and agent `env` blocks (variable references such as `${env:TOKEN}`, `${input:id}` or `Bearer ${VAR}` are treated as placeholders)
   - Unpinned MCP launchers (`npx -y pkg` without a version, `pkg@latest`, `uvx pkg`, and the same via `pnpm dlx`, `yarn dlx`, `bun x`, `npm exec`, `pipx run`)
-  - Unencrypted `http://` remote MCP URLs, pipe-to-shell commands and hooks
+  - Unencrypted `http://` remote MCP URLs (`url`, `serverUrl`, `httpUrl`), pipe-to-shell commands and hooks
   - Broad filesystem grants (`additionalDirectories`, filesystem MCP servers rooted at `/` or `$HOME`)
   - Config files writable by group/others (`chmod 600` fix)
 - **Project secret scan** — Anthropic, OpenAI, GitHub, AWS, Google, Slack, Stripe, private keys, JWTs, Supabase `service_role` JWTs, and generic high-entropy secret assignments. **Every match is masked** (`sk-ant-***...ab12`).
@@ -114,8 +114,8 @@ agent-sec-check scan . --json --fail-on high | jq '.findings[] | {ruleId, file, 
 
 | Scope | Paths |
 | --- | --- |
-| Project agent configs | `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `claude_desktop_config.json`, `.codex/config.toml`, and any `CLAUDE.md` / `AGENTS.md` |
-| Home agent configs | `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.config/Claude/claude_desktop_config.json`, `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| Project agent configs | `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `claude_desktop_config.json`, `.cursor/mcp.json`, `.vscode/mcp.json` (`servers` key), `.gemini/settings.json`, `.codex/config.toml`, and any `CLAUDE.md` / `AGENTS.md` |
+| Home agent configs | `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.config/Claude/claude_desktop_config.json`, `~/Library/Application Support/Claude/claude_desktop_config.json`, `~/.cursor/mcp.json`, `~/.gemini/settings.json`, `~/.codeium/windsurf/mcp_config.json`, `~/.config/devin/mcp_config.json`, `~/.cline/mcp.json`, `~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`, `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` |
 | Project files | Every text file up to 1 MB (skips `node_modules`, `.git`, `dist`, `build`, `.next`, lock files, and binaries) |
 | Dotenv files | `.env`, `.env.local`, `.env.*` (except `.env.example` / `.sample` / `.template`) |
 | Dev server configs | Root-level `vite.config.*`, `next.config.*`, `package.json` |
@@ -235,7 +235,7 @@ Summary: 0 findings (critical 0, high 0, medium 0, low 0)
 | `AGENT-005` | high | Pre-approved dangerous shell commands (`rm -rf`, `sudo`, `curl \| sh`, `chmod 777`, force push, ...) |
 | `AGENT-006` | high | Plaintext credential in MCP `env` / `headers` or agent `env` (masked) |
 | `AGENT-007` | medium | Unpinned MCP launcher package (`npx -y pkg`, `pkg@latest`, `pnpm dlx pkg`, `yarn dlx pkg`, `bun x pkg`, `npm exec pkg`, `uvx pkg`, `pipx run pkg`), including a launcher written inline in `command` or wrapped in Windows `cmd /c` |
-| `AGENT-008` | medium | Remote MCP server over unencrypted `http://` (non-localhost) |
+| `AGENT-008` | medium | Remote MCP server over unencrypted `http://` (non-localhost), read from `url`, `serverUrl` (Windsurf), or `httpUrl` (Gemini CLI) |
 | `AGENT-009` | high | MCP command or Claude hook that pipes remote content to a shell (`curl \| sh`, `wget \| bash`, `sh -c "curl ..."`, `eval "$(curl ...)"`) |
 | `AGENT-010` | high | Agent config file writable by group or others (`chmod 600` recommended) |
 | `AGENT-011` | medium | `enableAllProjectMcpServers: true` auto-approves every project MCP server |
@@ -305,7 +305,7 @@ The scanner discards the raw value after masking; source lines are never echoed 
 
 - [ ] SARIF reporter for GitHub code scanning
 - [ ] Baseline / ignore file (`.agent-sec-check.json`) with expiry dates for accepted risks
-- [ ] Support for more agent configs (Cursor, Windsurf, Gemini CLI, Cline)
+- [x] Support for more agent configs (Cursor, Windsurf, Gemini CLI, Cline, VS Code)
 - [ ] Additional secret providers and entropy tuning
 - [ ] Pre-commit hook and reusable GitHub Action
 - [ ] npm publish (`npx agent-sec-check scan .`)
@@ -317,7 +317,7 @@ The scanner discards the raw value after masking; source lines are never echoed 
 - `agent-sec-check` is **read-only and offline**: it reports issues, it does not fix them or rotate credentials, and it never verifies whether a found key is still live.
 - Detection is pattern- and heuristic-based (line-oriented regex plus a minimal TOML subset parser for Codex configs; the TOML subset covers tables, inline tables, and single- or multi-line arrays). Encrypted secrets, binary files, files over 1 MB, lock files, and vendored directories are skipped.
 - `.gitignore` matching implements the common pattern subset (`*`, `**`, `?`, directory patterns such as `secrets/`, leading `/`, `!` negation) rather than full git edge cases (character classes and escaped spaces are not parsed); tracked-file detection uses `git ls-files` when git is available.
-- Home-directory scanning only reads the specific config paths listed above.
+- Home-directory scanning only reads the specific config paths listed above. Cline's `cline_mcp_settings.json` is read from the Linux and macOS VS Code globalStorage folders; Windows `%APPDATA%` and VS Code fork folders (Cursor, VSCodium, Insiders) are not scanned.
 
 ---
 
