@@ -629,3 +629,198 @@ test('parses multi-line Codex args arrays for unpinned and broad-path checks', (
   assert.equal(credential[0]?.match, `mc***...${rawToken.slice(-4)}`);
   assert.equal(JSON.stringify(result).includes(rawToken), false);
 });
+
+test('scans Cursor, VS Code, and Gemini CLI project MCP configs', () => {
+  const cursor = JSON.stringify(
+    {
+      mcpServers: {
+        github: {
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          env: { GITHUB_TOKEN: '${env:GITHUB_TOKEN}' },
+        },
+        remote: {
+          url: 'http://mcp.example.com/mcp',
+          headers: { Authorization: 'Bearer ${env:MCP_TOKEN}' },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const vscode = JSON.stringify(
+    {
+      inputs: [
+        { type: 'promptString', id: 'github-token', description: 'GitHub PAT', password: true },
+      ],
+      servers: {
+        github: {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github@1.2.3'],
+          env: { GITHUB_PERSONAL_ACCESS_TOKEN: '${input:github-token}' },
+        },
+        docs: { type: 'http', url: 'http://docs.example.com/mcp' },
+        playwright: { type: 'stdio', command: 'npx', args: ['-y', '@playwright/mcp'] },
+      },
+    },
+    null,
+    2,
+  );
+  const gemini = JSON.stringify(
+    {
+      mcpServers: {
+        linear: { httpUrl: 'http://linear.example.com/mcp' },
+        local: { command: 'uvx', args: ['mcp-server-git'] },
+        secure: { httpUrl: 'https://secure.example.com/mcp' },
+      },
+    },
+    null,
+    2,
+  );
+
+  const result = scanFixture({
+    '.cursor/mcp.json': cursor,
+    '.vscode/mcp.json': vscode,
+    '.gemini/settings.json': gemini,
+  });
+
+  const unpinned = findingsByRule(result, 'AGENT-007');
+  assert.ok(
+    unpinned.some(
+      (f) =>
+        f.file === '.cursor/mcp.json' &&
+        f.message.includes('"github"') &&
+        f.message.includes('package "@modelcontextprotocol/server-github"'),
+    ),
+  );
+  assert.ok(
+    unpinned.some((f) => f.file === '.vscode/mcp.json' && f.message.includes('"playwright"')),
+  );
+  assert.ok(
+    unpinned.some((f) => f.file === '.gemini/settings.json' && f.message.includes('"local"')),
+  );
+  assert.equal(unpinned.some((f) => f.message.includes('"github"') && f.file === '.vscode/mcp.json'), false);
+  assert.equal(unpinned.length, 3);
+
+  const http = findingsByRule(result, 'AGENT-008');
+  assert.ok(http.some((f) => f.file === '.cursor/mcp.json' && f.message.includes('http://mcp.example.com/mcp')));
+  assert.ok(http.some((f) => f.file === '.vscode/mcp.json' && f.message.includes('http://docs.example.com/mcp')));
+  assert.ok(http.some((f) => f.file === '.gemini/settings.json' && f.message.includes('http://linear.example.com/mcp')));
+  assert.equal(http.some((f) => f.message.includes('secure.example.com')), false);
+  assert.equal(http.length, 3);
+
+  // Gemini CLI stores the Streamable HTTP endpoint in "httpUrl"; the finding must point at that line.
+  const geminiHttp = http.find((f) => f.file === '.gemini/settings.json');
+  const geminiLines = gemini.split('\n');
+  const expectedGeminiLine = geminiLines.findIndex((line) => line.includes('"httpUrl": "http://linear')) + 1;
+  assert.equal(geminiHttp?.line, expectedGeminiLine);
+
+  // ${env:...}, ${input:...} and Bearer variable references are not hardcoded credentials.
+  assert.equal(findingsByRule(result, 'AGENT-006').length, 0);
+});
+
+test('scans home-level Cursor, Gemini CLI, Windsurf/Devin, and Cline MCP configs', () => {
+  const rawToken = fakeMcpCredential();
+  const homeFiles = {
+    '.cursor/mcp.json': JSON.stringify(
+      { mcpServers: { cursorGlobal: { command: 'uvx', args: ['mcp-server-git'] } } },
+      null,
+      2,
+    ),
+    '.gemini/settings.json': JSON.stringify(
+      { mcpServers: { geminiGlobal: { httpUrl: 'http://gemini.example.com/mcp' } } },
+      null,
+      2,
+    ),
+    '.codeium/windsurf/mcp_config.json': JSON.stringify(
+      {
+        mcpServers: {
+          windsurf: { serverUrl: 'http://windsurf.example.com/mcp', headers: { API_KEY: 'Bearer ${env:WS_TOKEN}' } },
+        },
+      },
+      null,
+      2,
+    ),
+    '.config/devin/mcp_config.json': JSON.stringify(
+      { mcpServers: { devin: { serverUrl: 'http://devin.example.com/mcp' } } },
+      null,
+      2,
+    ),
+    '.cline/mcp.json': JSON.stringify(
+      { mcpServers: { clineCli: { command: 'npx', args: ['-y', 'unpinned-cline-server'] } } },
+      null,
+      2,
+    ),
+    '.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json': JSON.stringify(
+      {
+        mcpServers: {
+          clineLinux: {
+            command: 'npx',
+            args: ['-y', '@modelcontextprotocol/server-github@1.2.3'],
+            env: { CUSTOM_API_TOKEN: rawToken },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    'Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json': JSON.stringify(
+      { mcpServers: { clineMac: { command: 'npx', args: ['-y', 'unpinned-mac-server'] } } },
+      null,
+      2,
+    ),
+  };
+
+  const result = scanFixture({ 'README.md': '# project\n' }, homeFiles);
+
+  const unpinned = findingsByRule(result, 'AGENT-007');
+  assert.ok(unpinned.some((f) => f.file === '~/.cursor/mcp.json' && f.message.includes('"cursorGlobal"')));
+  assert.ok(unpinned.some((f) => f.file === '~/.cline/mcp.json' && f.message.includes('"clineCli"')));
+  assert.ok(
+    unpinned.some(
+      (f) =>
+        f.file ===
+          '~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json' &&
+        f.message.includes('"clineMac"'),
+    ),
+  );
+  assert.equal(unpinned.length, 3);
+
+  const http = findingsByRule(result, 'AGENT-008');
+  assert.ok(http.some((f) => f.file === '~/.gemini/settings.json'));
+  assert.ok(http.some((f) => f.file === '~/.codeium/windsurf/mcp_config.json'));
+  assert.ok(http.some((f) => f.file === '~/.config/devin/mcp_config.json'));
+  assert.equal(http.length, 3);
+
+  const credentials = findingsByRule(result, 'AGENT-006');
+  assert.equal(credentials.length, 1);
+  assert.equal(
+    credentials[0]?.file,
+    '~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json',
+  );
+  assert.equal(credentials[0]?.match, `mc***...${rawToken.slice(-4)}`);
+  assert.equal(JSON.stringify(result).includes(rawToken), false);
+  // Windsurf header uses Bearer ${env:...}, so it must not be reported as a literal credential.
+  assert.equal(credentials.some((f) => f.file.includes('windsurf')), false);
+});
+
+test('treats Bearer ${env:VAR}, ${VAR:-default}, and bare $VAR references as placeholders', () => {
+  const mcp = {
+    mcpServers: {
+      github: {
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-github@1.2.3'],
+        env: {
+          CUSTOM_API_TOKEN: '${env:CUSTOM_API_TOKEN}',
+          FALLBACK_TOKEN: '${MY_TOKEN:-fallback-value}',
+          BARE_TOKEN: '$MY_TOKEN',
+        },
+        headers: { Authorization: 'Bearer ${env:GITHUB_TOKEN}' },
+      },
+    },
+  };
+  const result = scanFixture({ '.mcp.json': JSON.stringify(mcp, null, 2) });
+  assert.equal(findingsByRule(result, 'AGENT-006').length, 0);
+  assert.equal(result.findings.length, 0);
+});
