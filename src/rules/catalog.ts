@@ -120,7 +120,7 @@ const RULE_LIST: RuleDefinition[] = [
     severity: 'medium',
     category: 'agent-config',
     description:
-      'CLAUDE.md or AGENTS.md tells the agent to run commands without asking, bypass permissions, or ignore prior instructions.',
+      'An agent instruction file (CLAUDE.md, AGENTS.md, GEMINI.md, Cursor / Windsurf / Cline rules, or GitHub Copilot instructions) tells the agent to run commands without asking, bypass permissions, or ignore prior instructions.',
     remediation:
       'Keep approval requirements in agent settings rather than instruction files, and review third-party CLAUDE.md/AGENTS.md before use.',
   },

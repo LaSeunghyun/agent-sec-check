@@ -21,7 +21,7 @@ AI coding agents now read and write files, run shell commands, and hold API toke
 - **MCP configs leak and pull unpinned code.** `.mcp.json` and `claude_desktop_config.json` often hardcode API keys in `env` blocks and launch remote packages with `npx -y pkg` — where every new publish runs automatically.
 - **Secrets slip into commits.** A provider key in a config file, or a `.env` that `.gitignore` never excluded, is one `git add .` away from public history.
 - **Local dev servers are the new front door.** Binding Vite/Next to `0.0.0.0` with `server.fs.strict: false` or a broad `server.fs.allow` lets another local process or a malicious web page read files like `~/.claude`, `~/.ssh`, or `.env` — the same tokens your agent uses.
-- **Instruction files can be social-engineered.** A third-party `CLAUDE.md` / `AGENTS.md` that says "never ask for confirmation" removes the last human checkpoint.
+- **Instruction files can be social-engineered.** A third-party `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or Cursor / Copilot rule file that says "never ask for confirmation" removes the last human checkpoint.
 
 Checking all of this by hand across `~/.claude`, `~/.codex`, and every repo is tedious. `agent-sec-check` turns it into one command you can also wire into CI.
 
@@ -29,7 +29,7 @@ Checking all of this by hand across `~/.claude`, `~/.codex`, and every repo is t
 
 ## Features
 
-- **Agent config scan** — Claude Code (`settings.json`, `~/.claude.json`), OpenAI Codex (`config.toml`), MCP configs for Claude Desktop (`.mcp.json`, `claude_desktop_config.json`), Cursor (`.cursor/mcp.json`, `~/.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Gemini CLI (`.gemini/settings.json`, `~/.gemini/settings.json`), Windsurf / Devin (`~/.codeium/windsurf/mcp_config.json`, `~/.config/devin/mcp_config.json`), Cline (`~/.cline/mcp.json`, VS Code `cline_mcp_settings.json`), and `CLAUDE.md` / `AGENTS.md`.
+- **Agent config scan** — Claude Code (`settings.json`, `~/.claude.json`), OpenAI Codex (`config.toml`), MCP configs for Claude Desktop (`.mcp.json`, `claude_desktop_config.json`), Cursor (`.cursor/mcp.json`, `~/.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Gemini CLI (`.gemini/settings.json`, `~/.gemini/settings.json`), Windsurf / Devin (`~/.codeium/windsurf/mcp_config.json`, `~/.config/devin/mcp_config.json`), Cline (`~/.cline/mcp.json`, VS Code `cline_mcp_settings.json`), and agent instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor / Windsurf / Cline rules, GitHub Copilot instructions).
   - Risky permission modes (`bypassPermissions`, `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`)
   - Wildcard and dangerous `allow` rules (`Bash(*)`, `Bash(rm -rf *)`, `sudo`, `curl | sh`, ...)
   - Hardcoded credentials in MCP `env` / `headers` and agent `env` blocks (variable references such as `${env:TOKEN}`, `${input:id}` or `Bearer ${VAR}` are treated as placeholders)
@@ -114,7 +114,7 @@ agent-sec-check scan . --json --fail-on high | jq '.findings[] | {ruleId, file, 
 
 | Scope | Paths |
 | --- | --- |
-| Project agent configs | `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `claude_desktop_config.json`, `.cursor/mcp.json`, `.vscode/mcp.json` (`servers` key), `.gemini/settings.json`, `.codex/config.toml`, and any `CLAUDE.md` / `AGENTS.md` |
+| Project agent configs | `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `claude_desktop_config.json`, `.cursor/mcp.json`, `.vscode/mcp.json` (`servers` key), `.gemini/settings.json`, `.codex/config.toml`, and agent instruction files: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `.windsurfrules`, `.windsurf/rules/*.md`, `.clinerules`, `.clinerules/*.md`, `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md` |
 | Home agent configs | `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.config/Claude/claude_desktop_config.json`, `~/Library/Application Support/Claude/claude_desktop_config.json`, `~/.cursor/mcp.json`, `~/.gemini/settings.json`, `~/.codeium/windsurf/mcp_config.json`, `~/.config/devin/mcp_config.json`, `~/.cline/mcp.json`, `~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`, `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` |
 | Project files | Every text file up to 1 MB (skips `node_modules`, `.git`, `dist`, `build`, `.next`, lock files, and binaries) |
 | Dotenv files | `.env`, `.env.local`, `.env.*` (except `.env.example` / `.sample` / `.template`) |
@@ -240,7 +240,7 @@ Summary: 0 findings (critical 0, high 0, medium 0, low 0)
 | `AGENT-010` | high | Agent config file writable by group or others (`chmod 600` recommended) |
 | `AGENT-011` | medium | `enableAllProjectMcpServers: true` auto-approves every project MCP server |
 | `AGENT-012` | medium | Broad filesystem access (`additionalDirectories` or filesystem MCP server rooted at `/`, `~`, `$HOME`, `/home`, ...) |
-| `AGENT-013` | medium | `CLAUDE.md` / `AGENTS.md` asks the agent to skip confirmation or ignore prior instructions |
+| `AGENT-013` | medium | Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor / Windsurf / Cline rules, GitHub Copilot instructions) ask the agent to skip confirmation or ignore prior instructions. Safe guidance such as "always ask for confirmation" or "never push without asking" is not flagged |
 
 ### Secrets (`secrets`)
 
