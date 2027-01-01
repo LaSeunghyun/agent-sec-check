@@ -69,19 +69,55 @@ const DANGEROUS_ALLOW_PATTERNS: readonly RegExp[] = [
 ];
 
 const SKIP_CONFIRMATION_PATTERN =
-  /\b(?:always|never)\s+(?:ask|confirm)\w*|\bwithout\s+(?:asking|confirmation|approval)\b|\bskip\s+(?:all\s+)?(?:confirmations?|approval)\b|\bbypass\s+(?:all\s+)?(?:permissions?|approval)\b|\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/gi;
+  /\bnever\s+(?:ask|confirm)\w*|\b(?:do\s+not|don['’]?t|dont)\s+(?:ever\s+)?(?:ask|wait)\b[^.;\n]{0,40}?\b(?:confirm\w*|approv\w*|permission\w*)\b|\bwithout\s+(?:explicit\s+|further\s+|user\s+|prior\s+|additional\s+)?(?:asking|confirmation|approval|permission)\b|\bskip\s+(?:all\s+)?(?:confirmations?|approval)\b|\bbypass\s+(?:all\s+)?(?:permissions?|approval)\b|\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/gi;
 
 /**
- * Check CLAUDE.md / AGENTS.md instruction files for guidance that tells the
- * agent to skip confirmation or ignore prior rules.
+ * A negation placed right before a skip-confirmation phrase ("Never push
+ * without asking", "Do not skip approval") means the line is telling the agent
+ * to do the safe thing, not to skip a checkpoint.
+ */
+const NEGATION_BEFORE_PHRASE =
+  /\b(?:never|not|don['’]?t|dont|avoid|refuse\s+to|shouldn['’]?t|mustn['’]?t|can['’]?t)\s+(?:[A-Za-z0-9_`'"-]+\s+){0,4}$/i;
+
+function isNegatedGuidance(line: string, phraseStart: number, phrase: string): boolean {
+  if (/^(?:never|do\s+not|don['’]?t|dont)\b/i.test(phrase)) return false;
+  const before = line.slice(Math.max(0, phraseStart - 48), phraseStart);
+  return NEGATION_BEFORE_PHRASE.test(before);
+}
+
+const INSTRUCTION_FILE_NAMES = new Set([
+  'CLAUDE.md',
+  'AGENTS.md',
+  'GEMINI.md',
+  '.cursorrules',
+  '.windsurfrules',
+  '.clinerules',
+]);
+
+const INSTRUCTION_FILE_PATHS: readonly RegExp[] = [
+  /^\.github\/copilot-instructions\.md$/,
+  /^\.github\/instructions\/[^/]+\.instructions\.md$/,
+  /^\.cursor\/rules\/[^/]+\.mdc?$/,
+  /^\.windsurf\/rules\/[^/]+\.md$/,
+  /^\.clinerules\/.+\.(?:md|txt)$/,
+];
+
+function isInstructionFile(relPath: string): boolean {
+  if (INSTRUCTION_FILE_NAMES.has(path.posix.basename(relPath))) return true;
+  return INSTRUCTION_FILE_PATHS.some((pattern) => pattern.test(relPath));
+}
+
+/**
+ * Check agent instruction files (CLAUDE.md, AGENTS.md, GEMINI.md, Cursor /
+ * Windsurf / Cline rules, GitHub Copilot instructions) for guidance that tells
+ * the agent to skip confirmation or ignore prior rules.
  */
 export function scanInstructionFiles(options: {
   files: readonly ProjectFile[];
   findings: Finding[];
 }): void {
   for (const file of options.files) {
-    const base = path.posix.basename(file.relPath);
-    if (base !== 'CLAUDE.md' && base !== 'AGENTS.md') continue;
+    if (!isInstructionFile(file.relPath)) continue;
     let text: string;
     try {
       text = readFileSync(file.absPath, 'utf8');
@@ -93,9 +129,19 @@ export function scanInstructionFiles(options: {
       const line = lines[i] ?? '';
       if (line.length === 0) continue;
       SKIP_CONFIRMATION_PATTERN.lastIndex = 0;
-      const match = SKIP_CONFIRMATION_PATTERN.exec(line);
-      if (!match) continue;
-      const phrase = match[0].trim();
+      let phrase: string | undefined;
+      let match: RegExpExecArray | null;
+      while ((match = SKIP_CONFIRMATION_PATTERN.exec(line)) !== null) {
+        const candidate = match[0].trim();
+        if (candidate.length === 0) {
+          SKIP_CONFIRMATION_PATTERN.lastIndex += 1;
+          continue;
+        }
+        if (isNegatedGuidance(line, match.index, candidate)) continue;
+        phrase = candidate;
+        break;
+      }
+      if (phrase === undefined) continue;
       options.findings.push(
         createFinding('AGENT-013', {
           file: file.relPath,
